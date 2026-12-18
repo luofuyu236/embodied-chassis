@@ -1,0 +1,516 @@
+diff --git a/Core/Src/dla_cart_loop.inc b/Core/Src/dla_cart_loop.inc
+--- a/Core/Src/dla_cart_loop.inc
++++ b/Core/Src/dla_cart_loop.inc
+@@ -340,10 +340,15 @@
+           }
+       }
+ 
++      /* FOLLOW 模式：档位写死 D，不依赖实体档位开关。 */
++      if (g_steering_mode == MODE_FOLLOW) {
++          current_gear = SCREEN_KEY_GEAR_D;
++      }
++
+       // CAN 伺服：遥控/训练/采集/跟随模式下发心跳（训练/采集不使能电机，仅读位置反馈）
+       if ((g_steering_mode == MODE_REMOTE || g_steering_mode == MODE_TRAINING ||
+            g_steering_mode == MODE_COLLECT || g_steering_mode == MODE_FOLLOW ||
+-           g_steering_mode == MODE_AUTO) && HAL_GetTick() - last_link_ms >= 50) {
++           g_steering_mode == MODE_AUTO) && HAL_GetTick() - last_link_ms >= 20) {
+           ServoCAN_SendLink(&g_servo);
+           last_link_ms = HAL_GetTick();
+       }
+@@ -640,6 +645,11 @@
+           }
+       }
+ 
++      /* 跟随模式固定前进挡：油门直接来自上位机，挡位不随油门大小变化。 */
++      if (g_steering_mode == MODE_FOLLOW) {
++          foc_gear_proto = 1U;
++      }
++
+       foc_steer_permille = 0;
+ 
+       /* 自动驾驶速度闭环(§1)：把 TARGET_SPEED(mm/s) 转成 throttle_permille。速度环在本板,
+@@ -710,6 +720,7 @@
+       /* FOC2 板：周期下发正式驾驶请求（CAN ID 0x210） */
+       {
+           static uint32_t last_foc_tx_ms = 0;
++          static uint8_t  s_last_gear_sent = 0xFFU;
+           uint32_t foc_now = HAL_GetTick();
+           /*
+            * ⭐⭐ 2026-08-30：这里从前有一个模式判断，现在没有了。
+@@ -746,6 +757,17 @@
+                                                 FocCAN_TestTimeout10ms(),
+                                                 band_percent);
+               } else {
++                  /* 驱动板换挡互锁：挂挡那一帧油门必须为 0。
++                   * 挡位变化时先补发一帧零油门的新挡位，再发正常油门帧。 */
++                  if (foc_gear_proto != s_last_gear_sent) {
++                      (void)FocCAN_SendDriveRequest(&g_foc_can, 0U,
++                                                    foc_steer_permille,
++                                                    foc_allow_drive, foc_brake,
++                                                    foc_gear_proto,
++                                                    FOC_CAN_DEFAULT_TIMEOUT_10MS,
++                                                    band_percent);
++                      s_last_gear_sent = foc_gear_proto;
++                  }
+                   (void)FocCAN_SendDriveRequest(&g_foc_can, foc_throttle_permille,
+                                                 foc_steer_permille,
+                                                 foc_allow_drive, foc_brake,
+@@ -918,21 +940,12 @@
+                   TrainUART_SendFollowReady(&tf);
+                   last_ready_send_ms = now;
+               }
+-              // 应用上位机转向指令（s_follow_cmd 已在电机块中轮询更新）
+-              if (home_position_valid) {
+-                  int32_t half = (int32_t)STEERING_POSITION_RANGE / 2;
+-                  if (half <= 0) half = 1;
+-                  int32_t target_position = home_position - (int32_t)s_follow_cmd.steer_01 * half / (10 * STEERING_PHYSICAL_DEG);
+-                  if (target_position < home_position - STEERING_POSITION_RANGE)
+-                      target_position = home_position - STEERING_POSITION_RANGE;
+-                  if (target_position > home_position + STEERING_POSITION_RANGE)
+-                      target_position = home_position + STEERING_POSITION_RANGE;
+-                  int32_t pos_diff = target_position - last_target_position;
+-                  if (pos_diff < 0) pos_diff = -pos_diff;
+-                  if (pos_diff > 300 || last_target_position == 0x7FFFFFFF) {
+-                      ServoCAN_GoToAbsolutePosition(&g_servo, target_position);
+-                      last_target_position = target_position;
+-                  }
++              // 应用上位机转向指令：DlaSteer 0x230 的目标单位是 ‰
++              {
++                  int32_t pm = (int32_t)s_follow_cmd.steer_01 * 1000 / MAX_STEER_01;
++                  if (pm > 1000) pm = 1000;
++                  if (pm < -1000) pm = -1000;
++                  ServoCAN_GoToAbsolutePosition(&g_servo, pm);
+               }
+               break;
+           }
+@@ -974,20 +987,11 @@
+                   last_auto_enable_ms = now;
+               }
+               // 应用 Jetson 转向指令(s_auto_cmd.steer_01，0.1° 左负右正;沿用跟随的位置换算)
+-              if (home_position_valid) {
+-                  int32_t half = (int32_t)STEERING_POSITION_RANGE / 2;
+-                  if (half <= 0) half = 1;
+-                  int32_t target_position = home_position - (int32_t)s_auto_cmd.steer_01 * half / (10 * STEERING_PHYSICAL_DEG);
+-                  if (target_position < home_position - STEERING_POSITION_RANGE)
+-                      target_position = home_position - STEERING_POSITION_RANGE;
+-                  if (target_position > home_position + STEERING_POSITION_RANGE)
+-                      target_position = home_position + STEERING_POSITION_RANGE;
+-                  int32_t pos_diff = target_position - last_target_position;
+-                  if (pos_diff < 0) pos_diff = -pos_diff;
+-                  if (pos_diff > 300 || last_target_position == 0x7FFFFFFF) {
+-                      ServoCAN_GoToAbsolutePosition(&g_servo, target_position);
+-                      last_target_position = target_position;
+-                  }
++              {
++                  int32_t pm = (int32_t)s_auto_cmd.steer_01 * 1000 / MAX_STEER_01;
++                  if (pm > 1000) pm = 1000;
++                  if (pm < -1000) pm = -1000;
++                  ServoCAN_GoToAbsolutePosition(&g_servo, pm);
+               }
+               break;
+           }
+@@ -1026,13 +1030,11 @@
+               int16_t spd_mm_s = speed_01kmh_to_mm_s(meas_01kmh, spd_reverse);
+               // 实测转向反馈 0.1°(左负右正)，由伺服位置反算(同训练帧约定)
+               int16_t steer_fb = 0;
+-              if (home_position_valid) {
+-                  int32_t half = (int32_t)STEERING_POSITION_RANGE / 2;
+-                  if (half <= 0) half = 1;
+-                  int32_t angle_deg = (int32_t)(home_position - g_servo.abs_pos) * STEERING_PHYSICAL_DEG / half;
+-                  if (angle_deg > STEERING_PHYSICAL_DEG) angle_deg = STEERING_PHYSICAL_DEG;
+-                  if (angle_deg < -STEERING_PHYSICAL_DEG) angle_deg = -STEERING_PHYSICAL_DEG;
+-                  steer_fb = (int16_t)(angle_deg * 10);
++              {
++                  int32_t st01 = (int32_t)g_servo.abs_pos * MAX_STEER_01 / 1000;
++                  if (st01 > MAX_STEER_01) st01 = MAX_STEER_01;
++                  if (st01 < -MAX_STEER_01) st01 = -MAX_STEER_01;
++                  steer_fb = (int16_t)st01;
+               }
+               uint8_t gear_proto = (current_gear == SCREEN_KEY_GEAR_P) ? 0 :
+                                    (current_gear == SCREEN_KEY_GEAR_R) ? 1 :
+
+diff --git a/Core/Src/servo_can.c b/Core/Src/servo_can.c
+--- a/Core/Src/servo_can.c
++++ b/Core/Src/servo_can.c
+@@ -2,109 +2,104 @@
+ #include <string.h>
+ #include <stdbool.h>
+ 
+-static void pack_int32_to_bytes(int32_t value, uint8_t *bytes)
+-{
+-  bytes[0] = (uint8_t)(value & 0xFF);
+-  bytes[1] = (uint8_t)((value >> 8) & 0xFF);
+-  bytes[2] = (uint8_t)((value >> 16) & 0xFF);
+-  bytes[3] = (uint8_t)((value >> 24) & 0xFF);
+-}
+-
+-static int32_t unpack_int32_from_bytes(const uint8_t *bytes)
+-{
+-  return ((int32_t)bytes[0]) | ((int32_t)bytes[1] << 8) | ((int32_t)bytes[2] << 16) | ((int32_t)bytes[3] << 24);
+-}
+-
+-void ServoCAN_Init(ServoCAN_t *s, uint8_t node_id)
+-{
+-  if (s == NULL || node_id > 99)
+-  {
+-    return;
+-  }
+-  s->node_id = node_id;
+-  s->can_id = 0x64U + node_id;
+-  s->heartbeat_seen = false;
+-  s->status = 0;
+-  s->abs_pos = 0;
+-  s->alarm_code_low = 0;
+-  s->alarm_code_high = 0;
+-}
+-
+-void ServoCAN_OnRxFrame(ServoCAN_t *s, uint32_t std_id, const uint8_t data[8])
+-{
+-  if (s == NULL || std_id != s->can_id || data == NULL)
+-  {
+-    return;
+-  }
+-  if (data[0] != s->node_id)
+-  {
+-    return;
+-  }
+-
+-  switch (data[1])
+-  {
+-    case 0x10U:
+-      s->status = data[2];
+-      s->abs_pos = unpack_int32_from_bytes(&data[3]);
+-      s->heartbeat_seen = true;
+-      break;
+-    case 0x05U:
+-      s->alarm_code_low = data[2];
+-      s->alarm_code_high = data[3];
+-      break;
+-    default:
+-      break;
+-  }
+-}
+-
+-static HAL_StatusTypeDef send_frame(ServoCAN_t *s, uint8_t cmd, const uint8_t payload[6])
+-{
+-  if (s == NULL)
+-  {
+-    return HAL_ERROR;
+-  }
+-
++/*
++ * DlaSteer-100K 转向执行器：0x230 指令 / 0x231 状态。
++ *
++ * 0x230 控制板发 20 ms
++ *   [0:1] i16 目标 ‰ -1000..1000
++ *   [2]   标志 b0 使能 b1 单位=mm b2 回中 b3 清故障(上升沿)
++ *   [3]   速度限制 0..255 (0=对端默认)
++ *   [4]   序列号(每帧自增)
++ *   [5]   指令超时 x10 ms (0=对端默认)
++ *   [6][7] 保留 0
++ *
++ * 0x231 执行器发 20 ms
++ *   [0:1] i16 位置 ‰   [2:3] i16 位置 mm x10
++ *   [4]   状态位        [5] 故障码   [6] i8 Iq A x10   [7] 序列号回显
++ */
++
++#define STEER_CMD_ID   0x230U
++#define STEER_STAT_ID  0x231U
++
++static int16_t  s_target_permille;
++static uint8_t  s_enable;
++static uint8_t  s_speed_limit;
++static uint8_t  s_seq;
++static uint8_t  s_clear_fault;
++
++static HAL_StatusTypeDef send_cmd(ServoCAN_t *s)
++{
+   CAN_TxHeaderTypeDef txHeader;
+   uint8_t txData[8];
+   uint32_t TxMailbox;
+ 
+-  txHeader.StdId = s->can_id;
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++
++  txHeader.StdId = STEER_CMD_ID;
+   txHeader.ExtId = 0;
+   txHeader.RTR = CAN_RTR_DATA;
+   txHeader.IDE = CAN_ID_STD;
+   txHeader.DLC = 8;
+   txHeader.TransmitGlobalTime = DISABLE;
+ 
+-  txData[0] = s->node_id;
+-  txData[1] = cmd;
+-  memcpy(&txData[2], payload, 6);
+-  txData[7] = 0xFF;
++  txData[0] = (uint8_t)((uint16_t)s_target_permille & 0xFFU);
++  txData[1] = (uint8_t)(((uint16_t)s_target_permille >> 8) & 0xFFU);
++  txData[2] = 0U;
++  if ((s_enable != 0U) && (s->actuation_allowed != 0U)) {
++    txData[2] |= 0x01U;
++  }
++  if (s_clear_fault != 0U) {
++    txData[2] |= 0x08U;
++    s_clear_fault = 0U;
++  }
++  txData[3] = s_speed_limit;
++  txData[4] = s_seq++;
++  txData[5] = 0U;
++  txData[6] = 0U;
++  txData[7] = 0U;
+ 
+   return HAL_CAN_AddTxMessage(&hcan1, &txHeader, txData, &TxMailbox);
+ }
+ 
+-/*
+- * 会让转向机构**动**的命令，统一在这里过一道闸。
+- *
+- * 放在被调用的这一侧，不是放在调用点：原来的毛病正是"规则写在调用点里,
+- * 下一个调用点不会知道" —— 整车使能 PD10 在驱动那几处都判了，而
+- * ServoCAN_Enable 六处、GoToAbsolutePosition 三处一处都没判。
+- * 在九个地方补 if 是把同一个病抄九遍；放进这里，新加的调用点想漏也漏不掉。
+- *
+- * ! 只挡"让它动"的：使能=1、设定位置、相对移动、速度模式、写零点。
+- *   放行的是使能=0、停止、心跳、清报警 —— **停下来永远是允许的**,
+- *   一个连"停"都要许可的闸，在最需要它的时候就是障碍。
+- */
+-static uint8_t may_actuate(ServoCAN_t *s)
+-{
+-  if (s == NULL) {
+-    return 0U;
+-  }
+-  if (s->actuation_allowed != 0U) {
+-    return 1U;
+-  }
+-  s->refused_count++;   /* 挡下要看得见 —— 静默的拒绝和坏掉的链路从外面一样 */
+-  return 0U;
++void ServoCAN_Init(ServoCAN_t *s, uint8_t node_id)
++{
++  (void)node_id;
++  if (s == NULL) {
++    return;
++  }
++  s->node_id = 1U;
++  s->can_id = STEER_CMD_ID;
++  s->heartbeat_seen = false;
++  s->status = 0U;
++  s->abs_pos = 0;
++  s->alarm_code_low = 0U;
++  s->alarm_code_high = 0U;
++  s->actuation_allowed = 0U;
++  s->refused_count = 0U;
++
++  s_target_permille = 0;
++  s_enable = 0U;
++  s_speed_limit = 0U;
++  s_seq = 0U;
++  s_clear_fault = 0U;
++}
++
++void ServoCAN_OnRxFrame(ServoCAN_t *s, uint32_t std_id, const uint8_t data[8])
++{
++  int16_t pos;
++
++  if ((s == NULL) || (std_id != STEER_STAT_ID) || (data == NULL)) {
++    return;
++  }
++
++  pos = (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
++  s->abs_pos = pos;
++  s->status = data[4];
++  s->alarm_code_low = data[5];
++  s->alarm_code_high = 0U;
++  s->heartbeat_seen = true;
+ }
+ 
+ void ServoCAN_SetActuationAllowed(ServoCAN_t *s, uint8_t allowed)
+@@ -116,86 +111,100 @@
+ 
+ HAL_StatusTypeDef ServoCAN_SendLink(ServoCAN_t *s)
+ {
+-  uint8_t payload[6] = {0};
+-  return send_frame(s, 0x08U, payload);
++  return send_cmd(s);
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_Enable(ServoCAN_t *s, uint8_t enable)
+ {
+-  uint8_t payload[6] = {0};
+-  /* 关使能不过闸：停下来永远是允许的。 */
+-  if ((enable != 0U) && (may_actuate(s) == 0U)) {
+-    return HAL_ERROR;
+-  }
+-
+-  payload[0] = enable ? 1U : 0U;
+-  return send_frame(s, 0x25U, payload);
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++  if ((enable != 0U) && (s->actuation_allowed == 0U)) {
++    s->refused_count++;
++    return HAL_ERROR;
++  }
++  s_enable = (enable != 0U) ? 1U : 0U;
++  return send_cmd(s);
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_SetMaxSpeedForPositioning(ServoCAN_t *s, int32_t speed)
+ {
+-  uint8_t payload[6] = {0};
+-  pack_int32_to_bytes(speed, &payload[1]);
+-  return send_frame(s, 0x23U, payload);
++  (void)s;
++  if (speed < 0) {
++    speed = 0;
++  }
++  if (speed > 255) {
++    speed = 255;
++  }
++  s_speed_limit = (uint8_t)speed;
++  return HAL_OK;
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_GoToAbsolutePosition(ServoCAN_t *s, int32_t position)
+ {
+-  uint8_t payload[6] = {0};
+-  if (may_actuate(s) == 0U) {
+-    return HAL_ERROR;
+-  }
+-
+-  pack_int32_to_bytes(position, &payload[1]);
+-  return send_frame(s, 0x22U, payload);
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++  if (s->actuation_allowed == 0U) {
++    s->refused_count++;
++    return HAL_ERROR;
++  }
++  if (position > 1000) {
++    position = 1000;
++  }
++  if (position < -1000) {
++    position = -1000;
++  }
++  s_target_permille = (int16_t)position;
++  return HAL_OK;
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_MoveRelative(ServoCAN_t *s, int32_t offset)
+ {
+-  uint8_t payload[6] = {0};
+-  if (may_actuate(s) == 0U) {
+-    return HAL_ERROR;
+-  }
+-
+-  pack_int32_to_bytes(offset, &payload[1]);
+-  return send_frame(s, 0x21U, payload);
++  (void)s;
++  (void)offset;
++  return HAL_OK;
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_SetSpeedMode(ServoCAN_t *s, int32_t speed)
+ {
+-  uint8_t payload[6] = {0};
+-  if (may_actuate(s) == 0U) {
+-    return HAL_ERROR;
+-  }
+-
+-  pack_int32_to_bytes(speed, &payload[1]);
+-  return send_frame(s, 0x20U, payload);
++  (void)s;
++  (void)speed;
++  return HAL_OK;
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_StopHoldEnable(ServoCAN_t *s)
+ {
+-  return send_frame(s, 0x26U, (uint8_t[6]){0});
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++  s_enable = 0U;
++  return send_cmd(s);
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_StopAndDisable(ServoCAN_t *s)
+ {
+-  return send_frame(s, 0x28U, (uint8_t[6]){0});
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++  s_enable = 0U;
++  return send_cmd(s);
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_ClearAlarm(ServoCAN_t *s)
+ {
+-  return send_frame(s, 0x81U, (uint8_t[6]){0});
++  if (s == NULL) {
++    return HAL_ERROR;
++  }
++  s_clear_fault = 1U;
++  return send_cmd(s);
+ }
+ 
+ HAL_StatusTypeDef ServoCAN_WriteCurrentPositionAsZero(ServoCAN_t *s, int32_t new_pos)
+ {
+-  uint8_t payload[6] = {0};
+-  if (may_actuate(s) == 0U) {
+-    return HAL_ERROR;
+-  }
+-
+-  pack_int32_to_bytes(new_pos, &payload[1]);
+-  return send_frame(s, 0x50U, payload);
++  (void)s;
++  (void)new_pos;
++  return HAL_OK;
+ }
+ 
+ /* 主循环里那个实例的拒绝计数，给诊断用(ST? / 参数表)。
+
+diff --git a/Debug/makefile b/Debug/makefile
+--- a/Debug/makefile
++++ b/Debug/makefile
+@@ -66,8 +66,8 @@
+ main-build: DlaBoard_B.elf secondary-outputs
+ 
+ # Tool invocations
+-DlaBoard_B.elf DlaBoard_B.map: $(OBJS) $(USER_OBJS) E:\selfdriving\STM32\code\DlaBoard_B\STM32F407VETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+-	arm-none-eabi-gcc -o "DlaBoard_B.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"E:\selfdriving\STM32\code\DlaBoard_B\STM32F407VETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="DlaBoard_B.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
++DlaBoard_B.elf DlaBoard_B.map: $(OBJS) $(USER_OBJS) D:/zhinengche/vfmcu_src/vision-follow-car-mcu-main/STM32F407VETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
++	arm-none-eabi-gcc -o "DlaBoard_B.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"D:/zhinengche/vfmcu_src/vision-follow-car-mcu-main/STM32F407VETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="DlaBoard_B.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+ 	@echo 'Finished building target: $@'
+ 	@echo ' '
+ 
+
+diff --git a/Debug/Core/Src/subdir.mk b/Debug/Core/Src/subdir.mk
+--- a/Debug/Core/Src/subdir.mk
++++ b/Debug/Core/Src/subdir.mk
+@@ -82,7 +82,7 @@
+ 
+ # Each subdirectory must supply rules for building sources it contributes
+ Core/Src/%.o Core/Src/%.su Core/Src/%.cyclo: ../Core/Src/%.c Core/Src/subdir.mk
+-	arm-none-eabi-gcc "$<" -mcpu=cortex-m4 -std=gnu11 -g3 -DDEBUG -DUSE_HAL_DRIVER -DSTM32F407xx -c -I../Core/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy -I../Drivers/CMSIS/Device/ST/STM32F4xx/Include -I../Drivers/CMSIS/Include -O0 -ffunction-sections -fdata-sections -Wall -fstack-usage -fcyclomatic-complexity -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@" --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -o "$@"
++	arm-none-eabi-gcc "$<" -mcpu=cortex-m4 -std=gnu11 -g3 -DDEBUG -DUSE_HAL_DRIVER -DSTM32F407xx -c -I../Core/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy -I../Drivers/CMSIS/Device/ST/STM32F4xx/Include -I../Drivers/CMSIS/Include -O0 -ffunction-sections -fdata-sections -Wall -fstack-usage -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@" --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -o "$@"
+ 
+ clean: clean-Core-2f-Src
+ 
+
+diff --git a/Debug/Drivers/STM32F4xx_HAL_Driver/Src/subdir.mk b/Debug/Drivers/STM32F4xx_HAL_Driver/Src/subdir.mk
+--- a/Debug/Drivers/STM32F4xx_HAL_Driver/Src/subdir.mk
++++ b/Debug/Drivers/STM32F4xx_HAL_Driver/Src/subdir.mk
+@@ -82,7 +82,7 @@
+ 
+ # Each subdirectory must supply rules for building sources it contributes
+ Drivers/STM32F4xx_HAL_Driver/Src/%.o Drivers/STM32F4xx_HAL_Driver/Src/%.su Drivers/STM32F4xx_HAL_Driver/Src/%.cyclo: ../Drivers/STM32F4xx_HAL_Driver/Src/%.c Drivers/STM32F4xx_HAL_Driver/Src/subdir.mk
+-	arm-none-eabi-gcc "$<" -mcpu=cortex-m4 -std=gnu11 -g3 -DDEBUG -DUSE_HAL_DRIVER -DSTM32F407xx -c -I../Core/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy -I../Drivers/CMSIS/Device/ST/STM32F4xx/Include -I../Drivers/CMSIS/Include -O0 -ffunction-sections -fdata-sections -Wall -fstack-usage -fcyclomatic-complexity -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@" --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -o "$@"
++	arm-none-eabi-gcc "$<" -mcpu=cortex-m4 -std=gnu11 -g3 -DDEBUG -DUSE_HAL_DRIVER -DSTM32F407xx -c -I../Core/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc -I../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy -I../Drivers/CMSIS/Device/ST/STM32F4xx/Include -I../Drivers/CMSIS/Include -O0 -ffunction-sections -fdata-sections -Wall -fstack-usage -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@" --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -o "$@"
+ 
+ clean: clean-Drivers-2f-STM32F4xx_HAL_Driver-2f-Src
+ 
+

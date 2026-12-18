@@ -1,0 +1,19 @@
+# build outputs
+*.o
+*.d
+*.su
+*.elf
+*.bin
+*.hex
+*.map
+build/
+dist/
+__pycache__/
+*.pyc
+*.log
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
